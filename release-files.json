@@ -1,0 +1,17 @@
+[
+  "project.py",
+  "selfcheck.py",
+  "README.md",
+  "LICENSE",
+  "contract.json",
+  "demo.json",
+  "pyproject.toml",
+  "uv.lock",
+  ".gitignore",
+  "release-files.json",
+  "docs/README.md",
+  "docs/design.md",
+  "frontend/index.html",
+  "frontend/style.css",
+  "frontend/app.js"
+]

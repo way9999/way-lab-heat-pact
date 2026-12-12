@@ -1,0 +1,42 @@
+# 本产品专属忽略规则（覆盖/补充根 .gitignore）
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# --- 通用构建产物 ---
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+dist/
+build/
+.output/
+.next/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# --- 硬件 / EDA ---
+*-autosave-*.kicad_sch
+*-autosave-*.kicad_pcb
+*-backups/
+*_bak/
+gerber/
+fab/
+output/
+
+# --- 代码 / CAD 之外、仅供本产品本地使用 ---
+# 例如传感器校准数据、私人笔记：
+# secrets/
+# data/raw/
+output/
+.omp/
+inbox/
+out/
+data/raw/
+public/

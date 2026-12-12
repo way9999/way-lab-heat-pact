@@ -1,0 +1,20 @@
+{
+  "slot_hours": 1,
+  "prices": [0.1, 0.12, 0.14],
+  "carbon_kg_per_kwh": [0.2, 0.2, 0.4],
+  "carbon_price_per_kg": 0,
+  "grid_limit_kw": [6, 6, 6],
+  "base_load_kw": [0.25, 0.25, 0.25],
+  "recovery_fraction": 0.75,
+  "heat_pump": {"cop": 4, "max_output_kw": 4},
+  "backup": {"cop": 1, "max_output_kw": 4},
+  "storage": {"capacity_kwh": 0.5, "initial_kwh": 0, "terminal_min_kwh": 0, "loss_per_slot": 0.02, "charge_efficiency": 0.95, "discharge_efficiency": 0.95, "max_charge_kw": 2, "max_discharge_kw": 2},
+  "jobs": [
+    {"id": "committed-render", "release": 0, "deadline": 3, "duration": 1, "power_kw": 2, "revenue": 0.5, "required": true},
+    {"id": "flexible-batch", "release": 0, "deadline": 3, "duration": 1, "power_kw": 1, "revenue": 0.05, "required": false}
+  ],
+  "scenarios": [
+    {"id": "mild", "weight": 1, "heat_demand_kwh": [0, 1, 1]},
+    {"id": "cold", "weight": 1, "heat_demand_kwh": [0, 1, 2]}
+  ]
+}

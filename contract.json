@@ -1,0 +1,61 @@
+{
+  "name": "Heat Pact",
+  "version": "0.1.0",
+  "purpose": "A local planning product for compute operators and heat consumers: decide which optional jobs to accept and when to run them while meeting heat commitments in each supplied scenario under a common grid connection limit.",
+  "scope": "Two-stage robust optimization: a common job schedule/acceptance is selected before the scenario; continuous thermal dispatch may depend on the entire revealed scenario. This is scenario recourse with perfect within-scenario foresight, not a causal controller or a probability guarantee. No hardware commands or automatic job execution.",
+  "implementation": "Self-contained products/heat-pact. Python 3.11+, scipy.optimize.milp (HiGHS). Local standard-library HTTP server serves an HTML/CSS/JS interface and JSON API. Product-local virtual environment and lockfile. No imports from experiments or other products.",
+  "input": {
+    "slot_hours": 1,
+    "prices": [0.14, 0.1, 0.08, 0.09, 0.15, 0.25],
+    "carbon_kg_per_kwh": [0.25, 0.2, 0.18, 0.2, 0.35, 0.4],
+    "carbon_price_per_kg": 0,
+    "grid_limit_kw": [5, 5, 5, 5, 5, 5],
+    "base_load_kw": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+    "recovery_fraction": 0.75,
+    "heat_pump": {"cop": 4, "max_output_kw": 4},
+    "backup": {"cop": 1, "max_output_kw": 4},
+    "storage": {"capacity_kwh": 4, "initial_kwh": 0, "terminal_min_kwh": 0, "loss_per_slot": 0.02, "charge_efficiency": 0.95, "discharge_efficiency": 0.95, "max_charge_kw": 4, "max_discharge_kw": 4},
+    "jobs": [
+      {"id": "render-a", "release": 0, "deadline": 4, "duration": 2, "power_kw": 2, "revenue": 1, "required": true},
+      {"id": "batch-b", "release": 1, "deadline": 6, "duration": 2, "power_kw": 2, "revenue": 0.7, "required": false}
+    ],
+    "scenarios": [
+      {"id": "mild", "weight": 1, "heat_demand_kwh": [0, 0, 1, 2, 1, 0]},
+      {"id": "cold", "weight": 1, "heat_demand_kwh": [0, 0, 2, 3, 2, 0]}
+    ]
+  },
+  "mathematics": [
+    "All slot quantities are kWh except per-slot input power in kW; multiply power limits and job power by slot_hours. Prices are currency/kWh, carbon price is currency/kgCO2. Revenue is currency/job.",
+    "For each job choose one contiguous start s with release <= s and s+duration <= deadline; required jobs must be chosen, optional jobs may be rejected. Job order is input order; output contains one schedule row per job with start integer or null, accepted boolean, finish integer or null.",
+    "IT energy E[t] = slot_hours * sum(power_kw of active jobs). Only IT energy supplies recoverable heat; base load and heat-pump/backup electricity do not. Source available A[t] = recovery_fraction * E[t].",
+    "For scenario k and slot t choose heat pump direct heat hd>=0, charge heat hc>=0, storage discharge useful heat sd>=0, backup useful heat b>=0, storage state S>=0 and binary charge mode. Heat pump output Q=hd+hc <= max_output_kw*slot_hours; its electricity is Q/COP; its source consumption is Q*(1-1/COP)<=A[t]. Thus Q=source_consumption+electricity exactly. Do not treat recovered low-grade source heat as already upgraded useful heat.",
+    "Demand balance hd+sd+b = heat_demand_kwh[k,t]. Storage recurrence S[t+1]=(1-loss_per_slot)*S[t] + charge_efficiency*hc - sd/discharge_efficiency. S[0]=initial_kwh, 0<=S<=capacity_kwh, S[H]>=terminal_min_kwh. hc<=max_charge_kw*slot_hours*mode, sd<=max_discharge_kw*slot_hours*(1-mode); no simultaneous charge/discharge. Backup does not charge storage. Excess recoverable source heat can be rejected without energy credit.",
+    "Grid energy G[k,t]=base_load_kw[t]*slot_hours+E[t]+Q/COP+b/backup.cop <= grid_limit_kw[t]*slot_hours. Backup useful heat b<=backup.max_output_kw*slot_hours.",
+    "Scenario electricity cost=sum(G*prices). Carbon=sum(G*carbon_kg_per_kwh). Carbon cost=carbon*carbon_price_per_kg. Net cost=electricity_cost+carbon_cost-sum(accepted revenue). Primary joint plan minimizes worst scenario net cost with epigraph z. Scenario weights only determine displayed expected values; robust objective does not use them as risk guarantees.",
+    "Compute-first baseline selects jobs/start times minimizing IT electricity+carbon cost-revenue under compute+base grid bounds, ignoring heat. Then reoptimize thermal dispatch for that fixed schedule on the same physics and scenarios; return its infeasibility honestly. No-heat baseline sets recovery_fraction=0 and reoptimizes all choices under the same heat requirement. No-storage ablation sets storage capacity/initial/terminal/charge/discharge to zero and reoptimizes.",
+    "Report the solver status and any available mip_gap; never label a time-limit incumbent optimal. Use a fixed small solve limit (e.g. 10 seconds) and structured solver_limit outcome. Validate NaN/Infinity, bool-as-number, array shapes, duplicate IDs, invalid windows/COP/efficiencies, nonfinite values and negative capacities. Negative electricity prices are valid. Input JSON is never overwritten."
+  ],
+  "output": {
+    "schema_version": "1.0",
+    "status": "optimal|infeasible|solver_limit",
+    "strategy": "joint|compute-first|no-heat|no-storage",
+    "objective_net_cost": 0,
+    "schedule": [{"id": "render-a", "accepted": true, "start": 0, "finish": 2}],
+    "scenarios": [{
+      "id": "mild", "electricity_cost": 0, "carbon_kg": 0, "carbon_cost": 0, "revenue": 0, "net_cost": 0,
+      "slots": [{"slot": 0, "it_kwh": 0, "base_kwh": 0, "source_available_kwh": 0, "source_used_kwh": 0, "hp_output_kwh": 0, "hp_electricity_kwh": 0, "hp_direct_kwh": 0, "storage_charge_kwh": 0, "storage_discharge_kwh": 0, "storage_start_kwh": 0, "storage_end_kwh": 0, "backup_heat_kwh": 0, "backup_electricity_kwh": 0, "heat_demand_kwh": 0, "grid_kwh": 0}]
+    }],
+    "summary": {"accepted_jobs": 0, "rejected_jobs": 0, "worst_net_cost": 0, "expected_net_cost": 0, "expected_carbon_kg": 0, "expected_backup_heat_kwh": 0, "expected_reused_source_kwh": 0},
+    "solver": {"name": "scipy-highs", "status": 0, "message": "", "mip_gap": 0, "seconds": 0},
+    "limitations": ["User-supplied scenario and equipment parameters; no field calibration or hardware control."]
+  },
+  "http": {
+    "bind": "127.0.0.1", "port": 8787,
+    "GET /api/demo": "input object, same as demo.json",
+    "POST /api/plan": "body {input: <input object>, strategy: joint|compute-first|no-heat|no-storage}; response output object, invalid input 400 {error:message}, solver failure structured status",
+    "GET /api/health": "{status:ok}",
+    "static": "Only explicitly served index.html, style.css and app.js; no arbitrary product filesystem serving. Request bodies bounded to 1 MB. Single local threaded server, one solver at a time. No authentication or external binding for this local tool."
+  },
+  "cli": ["python -B project.py plan INPUT.json --strategy joint", "python -B project.py compare INPUT.json", "python -B project.py serve --port 8787", "python -B selfcheck.py"],
+  "ui": "A complete useful local planning console. Edit scenario JSON, load the example, choose strategy and solve; compare all strategies via actual API; show job accept/reject and schedule, scenario selection, heat/demand/storage/grid time series or bars, cost/carbon/backup metrics and honest infeasible/errors. Download result JSON and current input. No fake metrics, mock API or made-up charts. Accessible keyboard controls, narrow layout, readable warm industrial style (ink/stone/copper), no external fonts or CDN. Escape untrusted IDs via textContent or equivalent. No explanatory isometric figure needed."
+}

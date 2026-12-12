@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#edeae2">
+  <title>Heat Pact · 热力与算力规划台</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">跳到规划工作区</a>
+  <header class="masthead">
+    <a class="brand" href="#workspace" aria-label="Heat Pact 工作区"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>HEAT PACT<span class="brand-divider">/</span><span class="brand-sub">规划台</span></a>
+    <div class="environment"><span class="status-dot" aria-hidden="true"></span>本地工具 <span class="tag">模拟规划</span></div>
+  </header>
+  <main id="workspace">
+    <section class="intro" aria-labelledby="page-title">
+      <div><p class="eyebrow">COMPUTE / HEAT / COMMITMENTS</p><h1 id="page-title">让算力排期，兑现供热承诺。</h1><p class="intro-copy">先决定接哪些任务、何时运行；任务决策跨场景固定，热泵与储热调度按场景调整。</p></div>
+      <div class="decision-note"><span class="note-label">决策边界</span><p>对所有给定场景满足供热与并网约束，优化最坏场景净成本。仅用于规划，不下发设备指令。</p></div>
+    </section>
+    <div class="workspace-grid">
+      <aside class="input-panel" aria-labelledby="input-title">
+        <div class="section-heading"><div><p class="eyebrow">01 / INPUT ASSUMPTIONS</p><h2 id="input-title">输入假设</h2></div><span id="input-origin" class="tag">未加载</span></div>
+        <div class="input-tools"><button id="load-demo" type="button">加载合成示例</button><button id="download-input" class="text-button" type="button" disabled>下载输入 ↓</button></div>
+        <label for="input-json" class="editor-label">规划输入 <span>JSON · 可编辑</span></label>
+        <textarea id="input-json" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="input-help input-facts" placeholder="从本地 API 加载示例，或粘贴自己的规划输入。"></textarea>
+        <p id="input-facts" class="input-facts">等待输入。</p>
+        <p id="input-help" class="help">示例为合成数据，并非实测。功率输入为 kW；时槽能量为 kWh；价格与收入使用输入自定的同一货币单位。编辑后旧结果立即清除。</p>
+        <details class="assumptions"><summary>模型与输入须知</summary><ul><li>任务连续运行；release / deadline / duration 均以时槽为单位，finish 为不包含的结束边界。</li><li>只有 IT 用电提供可回收低品位热源；热泵输出包含其耗电贡献，二者不能重复计入。</li><li>场景权重只用于期望值，不代表鲁棒方案的概率保证。负电价允许。</li><li>储热有损耗与效率，禁止同槽充放；备用热源不为储热充能。</li></ul></details>
+      </aside>
+      <div class="planning-panel">
+        <section class="strategy-panel" aria-labelledby="strategy-title">
+          <div class="section-heading"><div><p class="eyebrow">02 / PLANNING STRATEGY</p><h2 id="strategy-title">选择决策方式</h2></div><a class="quiet-link" href="#comparison">策略对照 ↘</a></div>
+          <label for="strategy">优化策略</label>
+          <div class="solve-controls"><select id="strategy" aria-describedby="strategy-help"><option value="joint">联合规划 · Joint</option><option value="compute-first">算力优先 · Compute-first</option><option value="no-heat">不回收余热 · No-heat</option><option value="no-storage">无储热 · No-storage</option></select><button id="solve" class="primary" type="button" disabled>求解当前策略 <span aria-hidden="true">→</span></button><button id="compare" type="button" disabled>比较全部四种</button></div>
+          <p id="strategy-help" class="help">共同优化任务接纳、排期与各场景热调度，最小化最坏场景净成本。</p>
+          <div id="activity" class="activity" role="status" aria-live="polite" aria-atomic="true">正在准备输入。</div>
+          <p id="error" class="error" role="alert" hidden></p>
+        </section>
+        <section id="comparison" class="comparison-panel" aria-labelledby="comparison-title">
+          <div class="section-heading"><div><p class="eyebrow">STRATEGY COMPARISON</p><h2 id="comparison-title">同一输入，四种取舍</h2></div><span class="small-note">逐一真实求解 · 不并发</span></div>
+          <p id="comparison-empty" class="empty-inline">运行一个策略，或比较全部四种。尚无求解结果。</p>
+          <div id="comparison-wrap" class="table-scroll" role="region" aria-label="策略比较表，支持横向滚动" tabindex="0" hidden><table><caption class="sr-only">同一输入的策略求解结果。成本为输入货币单位；期望值按场景权重计算。</caption><thead><tr><th scope="col">策略 / 查看</th><th scope="col">状态</th><th scope="col">最坏净成本</th><th scope="col">期望净成本</th><th scope="col">期望碳排 kg</th><th scope="col">期望备用热 kWh</th><th scope="col">接纳 / 拒绝</th></tr></thead><tbody id="comparison-body"></tbody></table></div>
+        </section>
+        <section id="results" class="result-panel" aria-labelledby="result-title" aria-busy="false">
+          <div class="section-heading"><div><p class="eyebrow">03 / DISPATCH & DECISIONS</p><h2 id="result-title">调度结果</h2></div><button id="download-result" class="text-button" type="button" disabled>下载结果 JSON ↓</button></div>
+          <div id="result-empty" class="empty-state"><div class="empty-symbol" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div><h3>先输入，再做决策。</h3><p>求解后在此检查任务取舍、供热平衡与用电时序。<br>没有 API 返回，就没有规划指标。</p></div>
+          <div id="result-content" hidden>
+            <div class="result-heading"><h3 id="result-strategy"></h3><span id="result-status" class="status-badge"></span></div>
+            <p id="result-outcome" class="help"></p>
+            <div id="metrics" class="metrics"></div>
+            <div class="solver-strip"><span id="solver-facts"></span><p id="solver-message"></p></div>
+            <div id="dispatch-content" hidden>
+              <div class="subsection-heading"><div><h3>场景热电调度</h3><p>任务排期不变，以下曲线随场景切换。</p></div><div class="scenario-control"><label for="scenario">查看场景</label><select id="scenario"></select></div></div>
+              <div id="scenario-metrics" class="scenario-metrics"></div>
+              <ul class="legend" aria-label="曲线图例"><li><span class="swatch grid"></span>并网用电</li><li><span class="swatch demand"></span>供热需求</li><li><span class="swatch pump"></span>热泵产热</li><li><span class="swatch storage"></span>槽末储热</li><li><span class="swatch backup"></span>备用供热</li></ul>
+              <div id="chart" class="chart-scroll" role="region" aria-label="场景时间序列，可横向滚动" tabindex="0"></div>
+              <p class="help chart-note">能量为每槽 kWh，储热为槽末库存 kWh；不是瞬时功率。时槽从 0 开始，曲线仅连接各槽数值。</p>
+              <details class="data-details" open><summary>曲线数值 · 可访问数据表</summary><div id="series-table" class="table-scroll" role="region" aria-label="时间序列数值，支持横向滚动" tabindex="0"></div></details>
+              <div class="subsection-heading"><div><h3>任务接纳与运行窗口</h3><p id="schedule-note">同一策略下，对所有场景使用同一排期。结束边界不包含在运行窗口中。</p></div><span class="tag">固定决策</span></div>
+              <div id="schedule" class="table-scroll" role="region" aria-label="任务排期，支持横向滚动" tabindex="0"></div>
+              <details id="slot-details" class="data-details"><summary>完整逐槽明细 · 电、热源与储热平衡</summary><div id="slot-table" class="table-scroll" role="region" aria-label="完整时槽数据，支持横向滚动" tabindex="0"></div></details>
+            </div>
+            <details class="limitations" open><summary>适用范围与求解限制</summary><p>模拟规划依赖用户给定的设备参数和场景。热调度假定整个场景已知，不是因果控制器、概率保证或现场标定结果。不会自动执行计算任务或操作硬件。</p><ul id="limitations-list"></ul></details>
+          </div>
+        </section>
+      </div>
+    </div>
+    <footer><span>HEAT PACT <span class="footer-slash">/</span> LOCAL PLANNING WORKSPACE</span><span>输入假设 → 共同排期 → 场景调度</span></footer>
+  </main>
+  <noscript><p class="error">此规划台需要启用 JavaScript 才能访问本地 API。</p></noscript>
+</body>
+</html>
