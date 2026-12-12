@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -167,13 +168,23 @@ class Model:
         np, Bounds, LinearConstraint, milp, csc_matrix = solver_runtime()
 
         matrix = csc_matrix((self.values, (self.rows, self.cols)), shape=(len(self.rlo), len(self.cost)))
-        return milp(np.asarray(self.cost), integrality=np.asarray(self.integer),
-                    bounds=Bounds(self.lo, self.hi),
-                    constraints=LinearConstraint(matrix, self.rlo, self.rhi),
-                    # HiGHS' default native pool can crash across HTTP worker
-                    # threads on Windows. SciPy forwards this HiGHS option.
-                    options={"time_limit": max(0.001, seconds - (time.monotonic() - began)),
-                             "mip_rel_gap": 0.0, "threads": 1})
+        with warnings.catch_warnings():
+            # threads is intentionally forwarded to HiGHS, not an unknown
+            # user option. Keep this known SciPy warning out of CLI JSON errors.
+            warnings.filterwarnings("ignore", category=RuntimeWarning,
+                                    message=r"Unrecognized options detected: \{'threads'\}")
+            result = milp(np.asarray(self.cost), integrality=np.asarray(self.integer),
+                          bounds=Bounds(self.lo, self.hi),
+                          constraints=LinearConstraint(matrix, self.rlo, self.rhi),
+                          # HiGHS' default native pool can crash across HTTP worker
+                          # threads on Windows. SciPy forwards this HiGHS option.
+                          options={"time_limit": max(0.001, seconds - (time.monotonic() - began)),
+                                   "mip_rel_gap": 0.0, "threads": 1})
+        # Frozen SciPy maps both HiGHS kModelError (2) and kInfeasible (8)
+        # to status 2. Its public result retains the native code in message.
+        if result.status not in (0, 1, 2) or (result.status == 2 and "(HiGHS Status 2:" in result.message):
+            raise ValueError(f"Numerical model/solver error; check input scales: {result.message}")
+        return result
 
 
 def build(data, compute_only=False, fixed=None):
@@ -288,9 +299,12 @@ def render(data, strategy, info, solution, starts, it, recourse):
         electricity = sum(r["grid_kwh"] * p for r, p in zip(rows, data["prices"]))
         carbon = sum(r["grid_kwh"] * c for r, c in zip(rows, data["carbon_kg_per_kwh"]))
         carbon_cost = carbon * data["carbon_price_per_kg"]
+        net = electricity + carbon_cost - revenue
+        if not all(math.isfinite(v) for v in (electricity, carbon, carbon_cost, revenue, net)):
+            raise ValueError("Numerical result error: nonfinite scenario totals; check input scales")
         out["scenarios"].append({"id": scenario["id"], "electricity_cost": electricity, "carbon_kg": carbon,
                                  "carbon_cost": carbon_cost, "revenue": revenue,
-                                 "net_cost": electricity + carbon_cost - revenue, "slots": rows})
+                                 "net_cost": net, "slots": rows})
     # Scale first to avoid overflow when summing finite, very large weights.
     scale = max(s["weight"] for s in data["scenarios"])
     total = sum(s["weight"] / scale for s in data["scenarios"])
@@ -305,6 +319,8 @@ def render(data, strategy, info, solution, starts, it, recourse):
                       "expected_carbon_kg": sum(w * s["carbon_kg"] for w, s in zip(weights, scenarios)),
                       "expected_backup_heat_kwh": sum(w * sum(r["backup_heat_kwh"] for r in s["slots"]) for w, s in zip(weights, scenarios)),
                       "expected_reused_source_kwh": sum(w * sum(r["source_used_kwh"] for r in s["slots"]) for w, s in zip(weights, scenarios))}
+    if not all(math.isfinite(v) for v in out["summary"].values()):
+        raise ValueError("Numerical result error: nonfinite summary; check input scales")
     return out
 
 

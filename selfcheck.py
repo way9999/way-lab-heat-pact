@@ -387,6 +387,30 @@ class Checks(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.plan(tiny(), "unknown")
 
+    def test_numerical_model_error_is_not_physical_infeasibility(self):
+        d = tiny()
+        d["prices"] = [1e16]
+        d["jobs"] = []
+        d["scenarios"][0]["heat_demand_kwh"] = [0]
+        # The all-zero plan is feasible. HiGHS rejects the coefficient scale,
+        # which must not become a claimed proof of physical infeasibility.
+        for strategy in p.STRATEGIES:
+            with self.subTest(strategy=strategy), self.assertRaisesRegex(ValueError, "Numerical model/solver error"):
+                p.plan(d, strategy)
+
+    def test_nonfinite_accounting_is_a_numerical_error(self):
+        d = tiny()
+        d["carbon_kg_per_kwh"] = [1e308]
+        # Zero carbon price keeps the MILP coefficients ordinary, but reporting
+        # 2.5e308 kg overflows. Reject instead of returning optimal with NaN/inf.
+        for strategy in p.STRATEGIES:
+            with self.subTest(strategy=strategy), self.assertRaisesRegex(ValueError, "Numerical result error"):
+                p.plan(d, strategy)
+        d["carbon_kg_per_kwh"] = [1e307]
+        out = self.solved(d)
+        near(out["scenarios"][0]["carbon_kg"], 2.5e307)
+        near(out["objective_net_cost"], 2.5)
+
     def test_limit_is_not_optimal(self):
         budget = p.SOLVE_SECONDS
         try:
@@ -488,6 +512,14 @@ raise SystemExit(project.main(sys.argv[1:]))
                         self.assertEqual(proc.returncode, 2)
                         self.assertEqual(proc.stdout, "")
                         self.assertEqual(p.loads(proc.stderr), {"error": "Duplicate JSON key: " + key})
+            d = tiny()
+            d["carbon_kg_per_kwh"] = [1e308]
+            source.write_text(json.dumps(d), encoding="utf-8")
+            for action in ("plan", "compare"):
+                proc = run([action, str(source)])
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(proc.stdout, "")
+                self.assertIn("Numerical result error", p.loads(proc.stderr)["error"])
 
     def test_actual_threaded_http(self):
         server = p.Server(("127.0.0.1", 0), p.Handler)
@@ -518,6 +550,13 @@ raise SystemExit(project.main(sys.argv[1:]))
                 status, result, _ = request("POST", "/api/plan", body)
                 self.assertEqual(status, 400, result)
                 self.assertIn("error", p.loads(result))
+            overflow = tiny()
+            overflow["carbon_kg_per_kwh"] = [1e308]
+            for strategy in p.STRATEGIES:
+                status, body, kind = request("POST", "/api/plan", json.dumps({"input": overflow, "strategy": strategy}))
+                self.assertEqual(status, 400)
+                self.assertIn("Numerical result error", p.loads(body)["error"])
+                self.assertIn("application/json", kind)
             for key in ("bad\ud800key", "bad\udfffkey", "重复键-\U0001f525"):
                 cases = [
                     (json.dumps({"input": DEMO, "strategy": key}), "Unknown strategy: " + key),

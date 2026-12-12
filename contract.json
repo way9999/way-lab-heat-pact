@@ -52,7 +52,7 @@
   "http": {
     "bind": "127.0.0.1", "port": 8787,
     "GET /api/demo": "input object, same as demo.json",
-    "POST /api/plan": "body {input: <input object>, strategy: joint|compute-first|no-heat|no-storage}; response output object, invalid input 400 {error:message}, solver failure structured status. JSON responses escape non-ASCII characters, including surrogate code points in rejected input error text; decoded string values are preserved.",
+    "POST /api/plan": "body {input: <input object>, strategy: joint|compute-first|no-heat|no-storage}; response output object, invalid input or numerical model/solver/result error 400 {error:message}, solver limit structured status. Finite inputs can overflow derived accounting; nonfinite scenario totals or summary are explicit numerical errors, not optimal plans. Numerical errors are not proofs of physical infeasibility. JSON responses escape non-ASCII characters, including surrogate code points in rejected input error text; decoded string values are preserved.",
     "GET /api/health": "{status:ok}",
     "static": "Only explicitly served index.html, style.css and app.js; no arbitrary product filesystem serving. Request bodies bounded to 1 MB. Single local threaded server, one solver at a time. No authentication or external binding for this local tool."
   },
