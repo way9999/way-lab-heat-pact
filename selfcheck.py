@@ -153,7 +153,6 @@ def enumerate_optimum(d):
     horizon, h = len(d["prices"]), d["slot_hours"]
     st, hp, back = d["storage"], d["heat_pump"], d["backup"]
     choices = [list(range(j["release"], j["deadline"] - j["duration"] + 1)) + ([] if j["required"] else [None]) for j in d["jobs"]]
-    modes = list(itertools.product((0, 1), repeat=horizon)) if st["capacity_kwh"] else [(0,) * horizon]
     best = math.inf
     for schedule in itertools.product(*choices):
         it = [sum(j["power_kw"] * h for j, start in zip(d["jobs"], schedule) if start is not None and start <= t < start + j["duration"]) for t in range(horizon)]
@@ -161,6 +160,14 @@ def enumerate_optimum(d):
         scenario_costs = []
         for scenario in d["scenarios"]:
             scenario_best = math.inf
+            # Choose one representative when a mode cannot change dispatch:
+            # no source/output/charge capacity => charge is always zero;
+            # zero demand => useful discharge is always zero.
+            modes = itertools.product(*[
+                (0,) if not (st["capacity_kwh"] and st["max_charge_kw"] and hp["max_output_kw"]
+                              and d["recovery_fraction"] and it[t])
+                else (1,) if demand == 0 else (0, 1)
+                for t, demand in enumerate(scenario["heat_demand_kwh"])])
             for mode in modes:
                 n = 5 * horizon
                 eq, rhs, ub, upper, bounds = [], [], [], [], []
@@ -277,6 +284,16 @@ class Checks(unittest.TestCase):
         d["scenarios"][0]["heat_demand_kwh"] = [0.5, 0.5]
         out = self.solved(d)
         near(out["objective_net_cost"], enumerate_optimum(d))
+        # Backup competes with direct HP and stored heat; negative prices can
+        # legitimately favor backup demand supply plus HP storage charging.
+        d = tiny()
+        d["slot_hours"] = 0.5
+        d["storage"].update(capacity_kwh=2, initial_kwh=1, loss_per_slot=0.1,
+                             charge_efficiency=0.8, discharge_efficiency=0.5,
+                             max_charge_kw=4, max_discharge_kw=4)
+        near(self.solved(d)["objective_net_cost"], 1.8)
+        d["prices"] = [-1]
+        near(self.solved(d)["objective_net_cost"], -3.25)
 
     def test_shared_robust_decision_and_baseline_infeasible(self):
         d = tiny(2)
