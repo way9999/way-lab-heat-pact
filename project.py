@@ -16,9 +16,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, milp
-from scipy.sparse import csc_matrix
 
 ROOT = Path(__file__).resolve().parent
 STRATEGIES = ("joint", "compute-first", "no-heat", "no-storage")
@@ -109,6 +106,8 @@ def validate(data):
             ident = item["id"]
             if not isinstance(ident, str) or not ident.strip() or ident in seen:
                 raise ValueError(f"{group}: empty or duplicate ID")
+            if any(0xD800 <= ord(char) <= 0xDFFF for char in ident):
+                raise ValueError(f"{group}: ID must contain valid Unicode scalar values")
             seen.add(ident)
             if group == "jobs":
                 for key in ("release", "deadline", "duration"):
@@ -134,7 +133,7 @@ class Model:
         self.cost, self.lo, self.hi, self.integer = [], [], [], []
         self.rows, self.cols, self.values, self.rlo, self.rhi = [], [], [], [], []
 
-    def var(self, lo=0, hi=np.inf, integer=False, cost=0):
+    def var(self, lo=0, hi=math.inf, integer=False, cost=0):
         index = len(self.cost)
         self.cost.append(cost)
         self.lo.append(lo)
@@ -142,7 +141,7 @@ class Model:
         self.integer.append(int(integer))
         return index
 
-    def row(self, terms, lo=-np.inf, hi=np.inf):
+    def row(self, terms, lo=-math.inf, hi=math.inf):
         index = len(self.rlo)
         for col, value in terms:
             if value:
@@ -153,13 +152,20 @@ class Model:
         self.rhi.append(hi)
 
     def solve(self, seconds):
+        began = time.monotonic()
+        # Invalid CLI/HTTP inputs need no numerical runtime. Import only to solve.
+        import numpy as np
+        from scipy.optimize import Bounds, LinearConstraint, milp
+        from scipy.sparse import csc_matrix
+
         matrix = csc_matrix((self.values, (self.rows, self.cols)), shape=(len(self.rlo), len(self.cost)))
         return milp(np.asarray(self.cost), integrality=np.asarray(self.integer),
                     bounds=Bounds(self.lo, self.hi),
                     constraints=LinearConstraint(matrix, self.rlo, self.rhi),
                     # HiGHS' default native pool can crash across HTTP worker
                     # threads on Windows. SciPy forwards this HiGHS option.
-                    options={"time_limit": max(0.001, seconds), "mip_rel_gap": 0.0, "threads": 1})
+                    options={"time_limit": max(0.001, seconds - (time.monotonic() - began)),
+                             "mip_rel_gap": 0.0, "threads": 1})
 
 
 def build(data, compute_only=False, fixed=None):
@@ -192,7 +198,7 @@ def build(data, compute_only=False, fixed=None):
     if compute_only:
         return m, starts, it, []
 
-    z = m.var(lo=-np.inf, cost=1)
+    z = m.var(lo=-math.inf, cost=1)
     store = data["storage"]
     hp_cop = data["heat_pump"]["cop"]
     backup_cop = data["backup"]["cop"]
@@ -338,7 +344,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.settimeout(5)
 
     def send(self, status, payload, kind="application/json; charset=utf-8"):
-        body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8") if not isinstance(payload, bytes) else payload
+        body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8") if not isinstance(payload, bytes) else payload
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
@@ -438,10 +444,10 @@ def main(argv=None):
         data = loads(args.input.read_text(encoding="utf-8"))
         validate(data)
         output = plan(data, args.strategy) if args.command == "plan" else {s: plan(data, s) for s in STRATEGIES}
-        print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
+        print(json.dumps(output, ensure_ascii=True, allow_nan=False, indent=2))
         return 0
     except (ValueError, OSError, OverflowError, RecursionError) as exc:
-        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({"error": str(exc)}, ensure_ascii=True), file=sys.stderr)
         return 2
 
 

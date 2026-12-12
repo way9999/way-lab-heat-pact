@@ -13,6 +13,7 @@ import itertools
 import json
 import math
 from pathlib import Path
+import os
 import platform
 import subprocess
 import sys
@@ -194,7 +195,8 @@ def enumerate_optimum(d):
                     ub.extend([row([(a, 1), (c, 1)]), row([(a, 1 - 1 / hp["cop"]), (c, 1 - 1 / hp["cop"])]),
                                row([(a, 1 / hp["cop"]), (c, 1 / hp["cop"]), (b, 1 / back["cop"])])])
                     upper.extend([hp["max_output_kw"] * h, d["recovery_fraction"] * it[t], d["grid_limit_kw"][t] * h - base])
-                result = linprog(cost, A_ub=ub, b_ub=upper, A_eq=eq, b_eq=rhs, bounds=bounds, method="highs")
+                result = linprog(cost, A_ub=ub, b_ub=upper, A_eq=eq, b_eq=rhs, bounds=bounds,
+                                 method="highs", options={"threads": 1})
                 if result.success:
                     scenario_best = min(scenario_best, constant + result.fun)
             scenario_costs.append(scenario_best)
@@ -350,6 +352,12 @@ class Checks(unittest.TestCase):
             d["jobs"][0][key] = value
             with self.assertRaises(ValueError):
                 p.plan(d)
+        for group in ("jobs", "scenarios"):
+            for surrogate in ("\ud800", "\udfff"):
+                d = tiny()
+                d[group][0]["id"] = "bad" + surrogate + "id"
+                with self.subTest(group=group, surrogate=repr(surrogate)), self.assertRaisesRegex(ValueError, "Unicode"):
+                    p.plan(d)
         d = tiny()
         d["scenarios"][0]["weight"] = 0
         with self.assertRaises(ValueError):
@@ -383,26 +391,54 @@ class Checks(unittest.TestCase):
             # File capture keeps Windows timeout handling independent of pipe EOF
             # and reader threads; still execute the real CLI and inspect both streams.
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
-                proc = subprocess.run(command + args, stdout=stdout, stderr=stderr, timeout=8)
+                proc = subprocess.run(command + args, stdout=stdout, stderr=stderr, timeout=8,
+                                      env=dict(os.environ, PYTHONIOENCODING="ascii"))
                 stdout.seek(0)
                 stderr.seek(0)
                 proc.stdout = stdout.read().decode("utf-8")
                 proc.stderr = stderr.read().decode("utf-8")
                 return proc
 
-        proc = run(["plan", str(source), "--strategy", "joint"])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        conservation(DEMO, p.loads(proc.stdout))
-        proc = run(["compare", str(source)])
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        results = p.loads(proc.stdout)
-        self.assertEqual(set(results), set(p.STRATEGIES))
-        for result in results.values():
-            conservation(DEMO, result)
+        # Real plan/compare output must preserve Unicode even through ASCII pipes.
+        unicode_demo = copy.deepcopy(DEMO)
+        unicode_demo["jobs"][0]["id"] = "作业-\U0001f525"
+        unicode_demo["scenarios"][0]["id"] = "供热-\U0001f321"
+        with tempfile.TemporaryDirectory(prefix="heat-pact-cli-") as directory:
+            unicode_source = Path(directory) / "input.json"
+            unicode_source.write_text(json.dumps(unicode_demo), encoding="utf-8")
+            proc = run(["plan", str(unicode_source), "--strategy", "joint"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            conservation(unicode_demo, p.loads(proc.stdout))
+            proc = run(["compare", str(unicode_source)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            results = p.loads(proc.stdout)
+            self.assertEqual(set(results), set(p.STRATEGIES))
+            for result in results.values():
+                conservation(unicode_demo, result)
         self.assertEqual(source.read_bytes(), before)
         proc = run(["plan", str(p.ROOT / "pyproject.toml")])
         self.assertEqual(proc.returncode, 2)
         self.assertIn("error", p.loads(proc.stderr))
+        with tempfile.TemporaryDirectory(prefix="heat-pact-unicode-") as directory:
+            source = Path(directory) / "invalid.json"
+            for group in ("jobs", "scenarios"):
+                for surrogate in ("\ud800", "\udfff"):
+                    d = tiny()
+                    d[group][0]["id"] = "bad" + surrogate + "id"
+                    source.write_text(json.dumps(d), encoding="utf-8")
+                    proc = run(["plan", str(source)])
+                    self.assertEqual(proc.returncode, 2)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertIn("Unicode", p.loads(proc.stderr)["error"])
+            for key in ("bad\ud800key", "bad\udfffkey", "重复键-\U0001f525"):
+                raw = "{" + json.dumps(key) + ":1," + json.dumps(key) + ":2}"
+                source.write_text(raw, encoding="utf-8")
+                for action in ("plan", "compare"):
+                    with self.subTest(command=action, key=repr(key)):
+                        proc = run([action, str(source)])
+                        self.assertEqual(proc.returncode, 2)
+                        self.assertEqual(proc.stdout, "")
+                        self.assertEqual(p.loads(proc.stderr), {"error": "Duplicate JSON key: " + key})
 
     def test_actual_threaded_http(self):
         server = p.Server(("127.0.0.1", 0), p.Handler)
@@ -433,6 +469,31 @@ class Checks(unittest.TestCase):
                 status, result, _ = request("POST", "/api/plan", body)
                 self.assertEqual(status, 400, result)
                 self.assertIn("error", p.loads(result))
+            for key in ("bad\ud800key", "bad\udfffkey", "重复键-\U0001f525"):
+                cases = [
+                    (json.dumps({"input": DEMO, "strategy": key}), "Unknown strategy: " + key),
+                    ("{" + json.dumps(key) + ":1," + json.dumps(key) + ":2}", "Duplicate JSON key: " + key),
+                ]
+                for raw, expected in cases:
+                    with self.subTest(error=repr(expected)):
+                        status, body, kind = request("POST", "/api/plan", raw)
+                        self.assertEqual(status, 400)
+                        self.assertEqual(p.loads(body), {"error": expected})
+                        self.assertIn("application/json", kind)
+            for group in ("jobs", "scenarios"):
+                for surrogate in ("\ud800", "\udfff"):
+                    d = tiny()
+                    d[group][0]["id"] = "bad" + surrogate + "id"
+                    status, body, _ = request("POST", "/api/plan", json.dumps({"input": d, "strategy": "joint"}))
+                    self.assertEqual(status, 400)
+                    self.assertIn("Unicode", p.loads(body)["error"])
+            # Proper supplementary characters remain usable; only lone surrogates fail.
+            d = tiny()
+            d["jobs"][0]["id"] = "job-\U0001f525"
+            d["scenarios"][0]["id"] = "heat-\U0001f321"
+            status, body, _ = request("POST", "/api/plan", json.dumps({"input": d, "strategy": "joint"}))
+            self.assertEqual(status, 200)
+            conservation(d, p.loads(body))
             self.assertEqual(request("POST", "/api/plan", b"x" * (p.MAX_BODY + 1))[0], 413)
             d = tiny()
             d["grid_limit_kw"] = [0]
