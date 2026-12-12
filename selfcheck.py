@@ -253,6 +253,51 @@ class Checks(unittest.TestCase):
         d["scenarios"][0]["heat_demand_kwh"] = [0.9]
         near(self.solved(d)["objective_net_cost"], 0)
 
+    def test_near_total_loss_preserves_initial_inventory(self):
+        d = tiny()
+        d["jobs"] = []
+        d["backup"]["max_output_kw"] = 0
+        d["storage"].update(capacity_kwh=1e10, initial_kwh=1e10,
+                             loss_per_slot=0.9999999999, discharge_efficiency=1,
+                             max_discharge_kw=10)
+        d["scenarios"][0]["heat_demand_kwh"] = [1]
+        retained = (1 - d["storage"]["loss_per_slot"]) * d["storage"]["initial_kwh"]
+        for strategy in ("joint", "compute-first", "no-heat"):
+            out = self.solved(d, strategy)
+            near(out["objective_net_cost"], 0)
+            row = out["scenarios"][0]["slots"][0]
+            near(row["storage_discharge_kwh"], 1)
+            near(row["storage_end_kwh"], retained - 1)
+        self.assertEqual(p.plan(d, "no-storage")["status"], "infeasible")
+        d["storage"]["terminal_min_kwh"] = 0.125
+        self.assertEqual(p.plan(d)["status"], "infeasible")
+        d["storage"].update(terminal_min_kwh=0, loss_per_slot=1)
+        self.assertEqual(p.plan(d)["status"], "infeasible")
+
+    def test_near_total_loss_preserves_charged_inventory(self):
+        d = tiny(2)
+        d["prices"] = [0, 0]
+        d["grid_limit_kw"] = [2e10, 10]
+        d["jobs"][0].update(deadline=1, power_kw=1e10)
+        d["heat_pump"]["max_output_kw"] = 1e10
+        d["backup"]["max_output_kw"] = 0
+        d["storage"].update(capacity_kwh=1e10, loss_per_slot=0.9999999999,
+                             max_charge_kw=1e10, max_discharge_kw=10)
+        d["scenarios"][0]["heat_demand_kwh"] = [0, 0.5]
+        for strategy in ("joint", "compute-first"):
+            out = self.solved(d, strategy)
+            near(out["objective_net_cost"], 0)
+            rows = out["scenarios"][0]["slots"]
+            near(rows[1]["storage_discharge_kwh"], 0.5)
+            self.assertGreaterEqual(rows[0]["storage_charge_kwh"],
+                                    0.5 / (1 - d["storage"]["loss_per_slot"]) - 2e-6)
+        for strategy in ("no-heat", "no-storage"):
+            self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+        d["storage"]["terminal_min_kwh"] = 0.75
+        self.assertEqual(p.plan(d)["status"], "infeasible")
+        d["storage"].update(terminal_min_kwh=0, loss_per_slot=1)
+        self.assertEqual(p.plan(d)["status"], "infeasible")
+
     def test_no_free_heat_required_infeasible_optional_rejected(self):
         d = tiny()
         d["jobs"] = []

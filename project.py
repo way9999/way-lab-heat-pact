@@ -249,8 +249,20 @@ def build(data, compute_only=False, fixed=None):
                 source_terms.extend((v, -output) for s, v in options.items() if s <= t < s + job["duration"])
             m.row(source_terms, hi=0)
             m.row([(hd, 1), (sd, 1), (b, 1)], demand, demand)
-            m.row([(state[t + 1], 1), (state[t], -(1 - store["loss_per_slot"])),
-                   (hc, -store["charge_efficiency"]), (sd, 1 / store["discharge_efficiency"])], 0, 0)
+            retained = 1 - store["loss_per_slot"]
+            balance = [(state[t + 1], 1), (hc, -store["charge_efficiency"]),
+                       (sd, 1 / store["discharge_efficiency"])]
+            # Substitute the known initial inventory before sparse coefficients
+            # reach HiGHS: tiny retention can still leave substantial heat.
+            initial_heat = retained * store["initial_kwh"] if t == 0 else 0
+            if t:
+                balance.append((state[t], -retained))
+                if retained:
+                    # Balance both sides of the coefficient range. A tiny
+                    # retention times a large variable inventory is not zero.
+                    scale = math.sqrt(retained)
+                    balance = [(v, coefficient / scale) for v, coefficient in balance]
+            m.row(balance, initial_heat, initial_heat)
             m.row([(hc, 1), (mode, -charge_max)], hi=0)
             m.row([(sd, 1), (mode, discharge_max)], hi=discharge_max)
             m.row([(it[t], 1), (hd, 1 / hp_cop), (hc, 1 / hp_cop), (b, 1 / backup_cop)],
