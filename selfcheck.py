@@ -399,6 +399,38 @@ class Checks(unittest.TestCase):
         self.assertIsNone(out["objective_net_cost"])
         self.assertEqual(out["scenarios"], [])
 
+    def test_cold_cli_import_does_not_spend_solve_budget(self):
+        # Actual cold process: delayed import exceeds its solve budget, while
+        # the empty plan is trivial. Do not fake the optimizer or its result.
+        script = """
+import builtins, sys, time
+import project
+original = builtins.__import__
+delayed = False
+def cold(name, *args, **kwargs):
+    global delayed
+    if name == 'numpy' and not delayed:
+        delayed = True
+        time.sleep(.3)
+    return original(name, *args, **kwargs)
+builtins.__import__ = cold
+project.SOLVE_SECONDS = .25
+raise SystemExit(project.main(sys.argv[1:]))
+"""
+        d = tiny()
+        d["jobs"] = []
+        d["scenarios"][0]["heat_demand_kwh"] = [0]
+        with tempfile.TemporaryDirectory(prefix="heat-pact-cold-") as directory:
+            source = Path(directory) / "input.json"
+            source.write_text(json.dumps(d), encoding="utf-8")
+            proc = subprocess.run([sys.executable, "-B", "-c", script, "plan", str(source),
+                                   "--strategy", "compute-first"], cwd=p.ROOT,
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = p.loads(proc.stdout)
+        conservation(d, out)
+        near(out["objective_net_cost"], 0)
+
     def test_actual_cli(self):
         command = [sys.executable, "-B", str(p.ROOT / "project.py")]
         source = p.ROOT / "demo.json"

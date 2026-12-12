@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from functools import cache
 from pathlib import Path
 import socket
 import sys
@@ -126,6 +127,16 @@ def validate(data):
     return data
 
 
+@cache
+def solver_runtime():
+    # Initialize once, after validation but outside the strategy solve budget.
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    from scipy.sparse import csc_matrix
+
+    return np, Bounds, LinearConstraint, milp, csc_matrix
+
+
 class Model:
     """Small sparse MILP builder; every energy variable is kWh per slot."""
 
@@ -153,10 +164,7 @@ class Model:
 
     def solve(self, seconds):
         began = time.monotonic()
-        # Invalid CLI/HTTP inputs need no numerical runtime. Import only to solve.
-        import numpy as np
-        from scipy.optimize import Bounds, LinearConstraint, milp
-        from scipy.sparse import csc_matrix
+        np, Bounds, LinearConstraint, milp, csc_matrix = solver_runtime()
 
         matrix = csc_matrix((self.values, (self.rows, self.cols)), shape=(len(self.rlo), len(self.cost)))
         return milp(np.asarray(self.cost), integrality=np.asarray(self.integer),
@@ -304,6 +312,7 @@ def plan(data, strategy="joint"):
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy: {strategy}")
     validate(data)
+    solver_runtime()  # Cold imports are startup, not optimization work.
     if strategy == "no-heat":
         data = dict(data, recovery_fraction=0)
     if strategy == "no-storage":
