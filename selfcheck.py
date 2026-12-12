@@ -270,6 +270,55 @@ class Checks(unittest.TestCase):
         d["jobs"][0]["revenue"] = 100
         self.assertFalse(self.solved(d)["schedule"][0]["accepted"])
 
+    def test_near_unit_cop_still_requires_source(self):
+        for cop in (1.00000001, 1.0000000001, 1.000000000001):
+            for recovery in (0, 0.75):
+                d = tiny()
+                d["jobs"] = []
+                d["heat_pump"]["cop"] = cop
+                d["recovery_fraction"] = recovery
+                d["backup"]["max_output_kw"] = 0
+                for strategy in p.STRATEGIES:
+                    with self.subTest(cop=cop, recovery=recovery, strategy=strategy):
+                        self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+            d = tiny()
+            d["heat_pump"]["cop"] = cop
+            d["backup"]["max_output_kw"] = 0
+            for strategy in ("joint", "compute-first", "no-storage"):
+                near(self.solved(d, strategy)["objective_net_cost"], 2 + 2 / cop)
+            self.assertEqual(p.plan(d, "no-heat")["status"], "infeasible")
+
+    def test_tiny_scheduled_source_near_unit_cop(self):
+        for cop in (1.0000000001, math.nextafter(1., 2.)):
+            for enough in (False, True):
+                d = tiny()
+                d["slot_hours"] = 0.5
+                d["heat_pump"].update(cop=cop, max_output_kw=4)
+                d["backup"]["max_output_kw"] = 0
+                d["recovery_fraction"] = 1
+                d["scenarios"][0]["heat_demand_kwh"] = [1]
+                d["jobs"][0]["power_kw"] = (4 if enough else 0.5) * ((cop - 1) / cop)
+                for required in (False, True):
+                    d["jobs"][0]["required"] = required
+                    for strategy in p.STRATEGIES:
+                        out = p.plan(d, strategy)
+                        # Compute-first may reject a tiny-cost optional job;
+                        # it does not optimize thermal feasibility in its tie.
+                        if enough and strategy != "no-heat" and (required or strategy != "compute-first"):
+                            conservation(d, out)
+                            self.assertTrue(out["schedule"][0]["accepted"])
+                            near(out["scenarios"][0]["slots"][0]["hp_output_kwh"], 1)
+                        elif not enough or strategy == "no-heat":
+                            self.assertEqual(out["status"], "infeasible")
+                        elif out["status"] == "optimal":
+                            conservation(d, out)
+                        else:
+                            self.assertEqual(out["status"], "infeasible")
+                            self.assertEqual(out["solver"]["stages"][0]["status"], 0)
+            d["jobs"] = []
+            for strategy in p.STRATEGIES:
+                self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+
     def test_backup_cannot_charge_and_negative_price_modes(self):
         d = tiny(2)
         d["jobs"] = []
@@ -520,6 +569,22 @@ raise SystemExit(project.main(sys.argv[1:]))
                 self.assertEqual(proc.returncode, 2)
                 self.assertEqual(proc.stdout, "")
                 self.assertIn("Numerical result error", p.loads(proc.stderr)["error"])
+            d = tiny()
+            d["jobs"] = []
+            d["heat_pump"]["cop"] = 1.0000000001
+            d["backup"]["max_output_kw"] = 0
+            source.write_text(json.dumps(d), encoding="utf-8")
+            proc = run(["plan", str(source)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(p.loads(proc.stdout)["status"], "infeasible")
+            d["heat_pump"]["cop"] = math.nextafter(1., 2.)
+            d["jobs"] = tiny()["jobs"]
+            d["jobs"][0]["power_kw"] = 4 * ((d["heat_pump"]["cop"] - 1) / d["heat_pump"]["cop"])
+            d["recovery_fraction"] = 1
+            source.write_text(json.dumps(d), encoding="utf-8")
+            proc = run(["plan", str(source)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            conservation(d, p.loads(proc.stdout))
 
     def test_actual_threaded_http(self):
         server = p.Server(("127.0.0.1", 0), p.Handler)
@@ -557,6 +622,20 @@ raise SystemExit(project.main(sys.argv[1:]))
                 self.assertEqual(status, 400)
                 self.assertIn("Numerical result error", p.loads(body)["error"])
                 self.assertIn("application/json", kind)
+            no_source = tiny()
+            no_source["jobs"] = []
+            no_source["heat_pump"]["cop"] = 1.0000000001
+            no_source["backup"]["max_output_kw"] = 0
+            status, body, _ = request("POST", "/api/plan", json.dumps({"input": no_source, "strategy": "joint"}))
+            self.assertEqual(status, 200)
+            self.assertEqual(p.loads(body)["status"], "infeasible")
+            no_source["heat_pump"]["cop"] = math.nextafter(1., 2.)
+            no_source["jobs"] = tiny()["jobs"]
+            no_source["jobs"][0]["power_kw"] = 4 * ((no_source["heat_pump"]["cop"] - 1) / no_source["heat_pump"]["cop"])
+            no_source["recovery_fraction"] = 1
+            status, body, _ = request("POST", "/api/plan", json.dumps({"input": no_source, "strategy": "joint"}))
+            self.assertEqual(status, 200)
+            conservation(no_source, p.loads(body))
             for key in ("bad\ud800key", "bad\udfffkey", "重复键-\U0001f525"):
                 cases = [
                     (json.dumps({"input": DEMO, "strategy": key}), "Unknown strategy: " + key),

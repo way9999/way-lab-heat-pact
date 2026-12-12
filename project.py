@@ -221,9 +221,15 @@ def build(data, compute_only=False, fixed=None):
     store = data["storage"]
     hp_cop = data["heat_pump"]["cop"]
     backup_cop = data["backup"]["cop"]
+    # Bind source directly to the schedule: tiny IT coefficients may be dropped
+    # from its accounting equality. Each binary contribution can be capped at
+    # hp_max because total output already has that bound (integer equivalence).
+    source_fraction = (hp_cop - 1) / hp_cop
     hp_max = data["heat_pump"]["max_output_kw"] * hours
     charge_max = store["max_charge_kw"] * hours
     discharge_max = store["max_discharge_kw"] * hours
+    source_outputs = [min(hp_max, hours * job["power_kw"] * data["recovery_fraction"] / source_fraction)
+                      for job in data["jobs"]]
     recourse = []
     for scenario in data["scenarios"]:
         state = [m.var(hi=store["capacity_kwh"]) for _ in range(horizon + 1)]
@@ -238,7 +244,10 @@ def build(data, compute_only=False, fixed=None):
             b = m.var(hi=data["backup"]["max_output_kw"] * hours)
             mode = m.var(hi=1, integer=True)
             m.row([(hd, 1), (hc, 1)], hi=hp_max)
-            m.row([(hd, 1 - 1 / hp_cop), (hc, 1 - 1 / hp_cop), (it[t], -data["recovery_fraction"])], hi=0)
+            source_terms = [(hd, 1), (hc, 1)]
+            for output, job, options in zip(source_outputs, data["jobs"], starts):
+                source_terms.extend((v, -output) for s, v in options.items() if s <= t < s + job["duration"])
+            m.row(source_terms, hi=0)
             m.row([(hd, 1), (sd, 1), (b, 1)], demand, demand)
             m.row([(state[t + 1], 1), (state[t], -(1 - store["loss_per_slot"])),
                    (hc, -store["charge_efficiency"]), (sd, 1 / store["discharge_efficiency"])], 0, 0)
@@ -273,14 +282,18 @@ def chosen_starts(starts, x):
     return [next((s for s, v in options.items() if x[v] > 0.5), None) for options in starts]
 
 
-def render(data, strategy, info, solution, starts, it, recourse):
+def render(data, strategy, info, solution, starts, recourse):
     out = empty_result(strategy, info)
     out["status"] = "optimal" if info["status"] == 0 else "solver_limit"
     selected = chosen_starts(starts, solution)
     out["schedule"] = [{"id": j["id"], "accepted": s is not None, "start": s,
                         "finish": None if s is None else s + j["duration"]} for j, s in zip(data["jobs"], selected)]
     revenue = sum(j["revenue"] for j, s in zip(data["jobs"], selected) if s is not None)
-    # Preserve solver values (including roundoff); never silently clip a violation.
+    # The schedule, not a near-zero continuous equality, defines IT energy.
+    it_energy = [data["slot_hours"] * sum(j["power_kw"] for j, s in zip(data["jobs"], selected)
+                                        if s is not None and s <= t < s + j["duration"])
+                 for t in range(len(data["prices"]))]
+    # Preserve thermal solver values (including roundoff); never clip a violation.
     val = lambda v: float(solution[v])
     for scenario, dispatch in zip(data["scenarios"], recourse):
         rows = []
@@ -289,13 +302,13 @@ def render(data, strategy, info, solution, starts, it, recourse):
             hp_e = q / data["heat_pump"]["cop"]
             backup_e = val(b) / data["backup"]["cop"]
             base = data["base_load_kw"][t] * data["slot_hours"]
-            rows.append({"slot": t, "it_kwh": val(it[t]), "base_kwh": base,
-                         "source_available_kwh": data["recovery_fraction"] * val(it[t]),
+            rows.append({"slot": t, "it_kwh": it_energy[t], "base_kwh": base,
+                         "source_available_kwh": data["recovery_fraction"] * it_energy[t],
                          "source_used_kwh": q - hp_e, "hp_output_kwh": q, "hp_electricity_kwh": hp_e,
                          "hp_direct_kwh": val(hd), "storage_charge_kwh": val(hc),
                          "storage_discharge_kwh": val(sd), "storage_start_kwh": val(begin),
                          "storage_end_kwh": val(end), "backup_heat_kwh": val(b), "backup_electricity_kwh": backup_e,
-                         "heat_demand_kwh": scenario["heat_demand_kwh"][t], "grid_kwh": base + val(it[t]) + hp_e + backup_e})
+                         "heat_demand_kwh": scenario["heat_demand_kwh"][t], "grid_kwh": base + it_energy[t] + hp_e + backup_e})
         electricity = sum(r["grid_kwh"] * p for r, p in zip(rows, data["prices"]))
         carbon = sum(r["grid_kwh"] * c for r, c in zip(rows, data["carbon_kg_per_kwh"]))
         carbon_cost = carbon * data["carbon_price_per_kg"]
@@ -347,7 +360,7 @@ def plan(data, strategy="joint"):
             if result.status != 0 or result.x is None:
                 return empty_result(strategy, stage)
             fixed = chosen_starts(starts, result.x)
-        model, starts, it, recourse = build(data, fixed=fixed)
+        model, starts, _, recourse = build(data, fixed=fixed)
         remaining = SOLVE_SECONDS - (time.monotonic() - begin)
         if remaining <= 0:
             info = {"name": "scipy-highs", "status": 1, "message": "Strategy time budget exhausted before recourse", "mip_gap": None, "seconds": time.monotonic() - begin, "stages": stages}
@@ -358,7 +371,7 @@ def plan(data, strategy="joint"):
             info["stages"] = stages
         if result.x is None or result.status not in (0, 1):
             return empty_result(strategy, info)
-        return render(data, strategy, info, result.x, starts, it, recourse)
+        return render(data, strategy, info, result.x, starts, recourse)
 
 
 class Handler(BaseHTTPRequestHandler):
