@@ -330,6 +330,40 @@ class Checks(unittest.TestCase):
                     if expected == "optimal":
                         conservation(d, out)
 
+    def test_opposed_storage_efficiencies_negative_price(self):
+        d = tiny()
+        d.update(slot_hours=1.5, prices=[-1])
+        d["jobs"][0].update(required=False, revenue=1)
+        d["backup"]["max_output_kw"] = 2
+        d["storage"].update(capacity_kwh=2e6, initial_kwh=1e6, loss_per_slot=1,
+                             charge_efficiency=1e-10, discharge_efficiency=1e-6,
+                             max_charge_kw=4, max_discharge_kw=4)
+        d["scenarios"][0]["heat_demand_kwh"] = [1]
+        for strategy in ("joint", "compute-first"):
+            out = self.solved(d, strategy)
+            near(out["objective_net_cost"], -5.75)
+            row = out["scenarios"][0]["slots"][0]
+            near(row["storage_charge_kwh"], 3)
+            near(row["backup_heat_kwh"], 1)
+        near(self.solved(d, "no-heat")["objective_net_cost"], -5)
+        near(self.solved(d, "no-storage")["objective_net_cost"], -5)
+
+    def test_small_price_large_charge_cost(self):
+        d = tiny(2)
+        d.update(slot_hours=0.5, prices=[-1e-10, -1e-10],
+                 carbon_kg_per_kwh=[0, 0], grid_limit_kw=[32e10, 32e10], recovery_fraction=1)
+        d["jobs"][0].update(deadline=1, power_kw=16e10, required=False)
+        d["heat_pump"].update(cop=2, max_output_kw=16e10)
+        d["backup"]["max_output_kw"] = 0
+        d["storage"].update(capacity_kwh=4, terminal_min_kwh=0.25, loss_per_slot=0,
+                             charge_efficiency=1e-10, max_charge_kw=16e10, max_discharge_kw=8)
+        d["scenarios"] = [{"id": "heat", "weight": 1, "heat_demand_kwh": [0.25, 0.5]},
+                          {"id": "zero-weight", "weight": 0, "heat_demand_kwh": [0.25, 0]}]
+        for strategy in ("joint", "compute-first"):
+            near(self.solved(d, strategy)["objective_net_cost"], -10.0000000000125)
+        for strategy in ("no-heat", "no-storage"):
+            self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+
     def test_no_free_heat_required_infeasible_optional_rejected(self):
         d = tiny()
         d["jobs"] = []
@@ -599,9 +633,16 @@ raise SystemExit(project.main(sys.argv[1:]))
         with tempfile.TemporaryDirectory(prefix="heat-pact-cold-") as directory:
             source = Path(directory) / "input.json"
             source.write_text(json.dumps(d), encoding="utf-8")
-            proc = subprocess.run([sys.executable, "-B", "-c", script, "plan", str(source),
-                                   "--strategy", "compute-first"], cwd=p.ROOT,
-                                  capture_output=True, text=True, timeout=10)
+            # File capture avoids Windows pipe EOF/reader-thread waits, as in
+            # the other real CLI checks; retain the actual cold process.
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                proc = subprocess.run([sys.executable, "-B", "-c", script, "plan", str(source),
+                                       "--strategy", "compute-first"], cwd=p.ROOT,
+                                      stdout=stdout, stderr=stderr, timeout=10)
+                stdout.seek(0)
+                stderr.seek(0)
+                proc.stdout = stdout.read().decode("utf-8")
+                proc.stderr = stderr.read().decode("utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = p.loads(proc.stdout)
         conservation(d, out)

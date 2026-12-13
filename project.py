@@ -192,6 +192,12 @@ def build(data, compute_only=False, fixed=None):
     hours = data["slot_hours"]
     horizon = len(data["prices"])
     rate = [p + c * data["carbon_price_per_kg"] for p, c in zip(data["prices"], data["carbon_kg_per_kwh"])]
+    # Change currency units, not the physical model. Presolve can substitute
+    # the epigraph and drop tiny objective coefficients even if its row was
+    # balanced. A common positive scale also preserves compute-first ties.
+    currency_unit = math.sqrt(min([1.0] + [abs(r) for r in rate if r]
+                                 + [j["revenue"] for j in data["jobs"] if j["revenue"]]))
+    rate = [r / currency_unit for r in rate]
     starts, revenue = [], []
     for j, job in enumerate(data["jobs"]):
         options = {}
@@ -199,9 +205,9 @@ def build(data, compute_only=False, fixed=None):
             lower, upper = 0, 1
             if fixed is not None:
                 lower = upper = int(fixed[j] == start)
-            var = m.var(lower, upper, integer=True, cost=-job["revenue"] if compute_only else 0)
+            var = m.var(lower, upper, integer=True, cost=-job["revenue"] / currency_unit if compute_only else 0)
             options[start] = var
-            revenue.append((var, job["revenue"]))
+            revenue.append((var, job["revenue"] / currency_unit))
         m.row([(v, 1) for v in options.values()], lo=1 if job["required"] else 0, hi=1)
         starts.append(options)
     it = []
@@ -256,17 +262,20 @@ def build(data, compute_only=False, fixed=None):
                 source_terms.extend((v, -output) for s, v in options.items() if s <= t < s + job["duration"])
             m.row(source_terms, hi=0)
             m.row([(hd, 1), (sd, 1), (b, 1)], demand, demand)
+            # Keep inventory-side flows explicit: balancing a row containing
+            # both eta_charge and 1/eta_discharge can still erase one of them.
+            charged = m.var()
+            withdrawn = m.var()
+            charge_scale = math.sqrt(store["charge_efficiency"])
+            discharge_scale = math.sqrt(store["discharge_efficiency"])
+            m.row([(charged, 1 / charge_scale), (hc, -charge_scale)], 0, 0)
+            m.row([(withdrawn, discharge_scale), (sd, -1 / discharge_scale)], 0, 0)
             retained = 1 - store["loss_per_slot"]
-            balance = [(state[t + 1], 1), (hc, -store["charge_efficiency"]),
-                       (sd, 1 / store["discharge_efficiency"])]
-            # Substitute fixed initial heat, then balance the entire row's
-            # coefficient range: tiny retention or charge efficiency can still
-            # multiply a large, physically meaningful inventory or heat flow.
+            balance = [(state[t + 1], 1), (charged, -1), (withdrawn, 1)]
             initial_heat = retained * store["initial_kwh"] if t == 0 else 0
             if t:
                 balance.append((state[t], -retained))
-            magnitudes = [abs(coefficient) for _, coefficient in balance if coefficient]
-            scale = math.sqrt(min(magnitudes)) * math.sqrt(max(magnitudes))
+            scale = math.sqrt(retained) if t and retained else 1
             m.row([(v, coefficient / scale) for v, coefficient in balance],
                   initial_heat / scale, initial_heat / scale)
             m.row([(hc, 1), (mode, -charge_max)], hi=0)
