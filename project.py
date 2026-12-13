@@ -242,6 +242,13 @@ def build(data, compute_only=False, fixed=None):
             hc = m.var(hi=min(hp_max, charge_max))
             sd = m.var(hi=discharge_max)
             b = m.var(hi=data["backup"]["max_output_kw"] * hours)
+            hp_e = m.var(hi=hp_max / hp_cop)
+            backup_e = m.var(hi=data["backup"]["max_output_kw"] * hours / backup_cop)
+            # Keep electricity explicit in grid/cost rows. A tiny 1/COP
+            # coefficient on large useful heat can otherwise disappear in HiGHS.
+            hp_scale, backup_scale = math.sqrt(hp_cop), math.sqrt(backup_cop)
+            m.row([(hd, 1 / hp_scale), (hc, 1 / hp_scale), (hp_e, -hp_scale)], 0, 0)
+            m.row([(b, 1 / backup_scale), (backup_e, -backup_scale)], 0, 0)
             mode = m.var(hi=1, integer=True)
             m.row([(hd, 1), (hc, 1)], hi=hp_max)
             source_terms = [(hd, 1), (hc, 1)]
@@ -252,23 +259,21 @@ def build(data, compute_only=False, fixed=None):
             retained = 1 - store["loss_per_slot"]
             balance = [(state[t + 1], 1), (hc, -store["charge_efficiency"]),
                        (sd, 1 / store["discharge_efficiency"])]
-            # Substitute the known initial inventory before sparse coefficients
-            # reach HiGHS: tiny retention can still leave substantial heat.
+            # Substitute fixed initial heat, then balance the entire row's
+            # coefficient range: tiny retention or charge efficiency can still
+            # multiply a large, physically meaningful inventory or heat flow.
             initial_heat = retained * store["initial_kwh"] if t == 0 else 0
             if t:
                 balance.append((state[t], -retained))
-                if retained:
-                    # Balance both sides of the coefficient range. A tiny
-                    # retention times a large variable inventory is not zero.
-                    scale = math.sqrt(retained)
-                    balance = [(v, coefficient / scale) for v, coefficient in balance]
-            m.row(balance, initial_heat, initial_heat)
+            magnitudes = [abs(coefficient) for _, coefficient in balance if coefficient]
+            scale = math.sqrt(min(magnitudes)) * math.sqrt(max(magnitudes))
+            m.row([(v, coefficient / scale) for v, coefficient in balance],
+                  initial_heat / scale, initial_heat / scale)
             m.row([(hc, 1), (mode, -charge_max)], hi=0)
             m.row([(sd, 1), (mode, discharge_max)], hi=discharge_max)
-            m.row([(it[t], 1), (hd, 1 / hp_cop), (hc, 1 / hp_cop), (b, 1 / backup_cop)],
+            m.row([(it[t], 1), (hp_e, 1), (backup_e, 1)],
                   hi=(data["grid_limit_kw"][t] - data["base_load_kw"][t]) * hours)
-            worst.extend([(it[t], rate[t]), (hd, rate[t] / hp_cop),
-                          (hc, rate[t] / hp_cop), (b, rate[t] / backup_cop)])
+            worst.extend([(it[t], rate[t]), (hp_e, rate[t]), (backup_e, rate[t])])
             dispatch.append((hd, hc, sd, b, state[t], state[t + 1]))
         base_cost = sum(rate[t] * data["base_load_kw"][t] * hours for t in range(horizon))
         m.row(worst, hi=-base_cost)

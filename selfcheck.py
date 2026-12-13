@@ -298,6 +298,38 @@ class Checks(unittest.TestCase):
         d["storage"].update(terminal_min_kwh=0, loss_per_slot=1)
         self.assertEqual(p.plan(d)["status"], "infeasible")
 
+    def test_tiny_charge_efficiency_preserves_stored_heat(self):
+        for efficiency in (1e-10, 1e-12):
+            for horizon in (1, 3):
+                d = tiny(horizon)
+                d["slot_hours"] = 0.5
+                d["prices"] = [0] * horizon
+                d["grid_limit_kw"] = [4e10] * horizon
+                d["recovery_fraction"] = 1
+                d["jobs"][0].update(duration=horizon, power_kw=2e10)
+                d["heat_pump"].update(cop=2, max_output_kw=2e10)
+                d["backup"]["max_output_kw"] = 0
+                d["storage"].update(capacity_kwh=2, terminal_min_kwh=0.5,
+                                     charge_efficiency=efficiency, max_charge_kw=2e10,
+                                     loss_per_slot=0.25)
+                for strategy in p.STRATEGIES:
+                    with self.subTest(efficiency=efficiency, horizon=horizon, strategy=strategy):
+                        if strategy == "no-storage" or (efficiency == 1e-10 and strategy != "no-heat"):
+                            out = self.solved(d, strategy)
+                            near(out["objective_net_cost"], 0)
+                            if strategy != "no-storage":
+                                self.assertGreaterEqual(out["scenarios"][0]["slots"][-1]["storage_end_kwh"],
+                                                        0.5 - TOL)
+                        else:
+                            self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+                d["storage"]["terminal_min_kwh"] = 1.5
+                expected = "optimal" if efficiency == 1e-10 and horizon == 3 else "infeasible"
+                for strategy in ("joint", "compute-first"):
+                    out = p.plan(d, strategy)
+                    self.assertEqual(out["status"], expected)
+                    if expected == "optimal":
+                        conservation(d, out)
+
     def test_no_free_heat_required_infeasible_optional_rejected(self):
         d = tiny()
         d["jobs"] = []
@@ -388,6 +420,32 @@ class Checks(unittest.TestCase):
         near(self.solved(d)["objective_net_cost"], 1.8)
         d["prices"] = [-1]
         near(self.solved(d)["objective_net_cost"], -3.25)
+
+    def test_large_cop_preserves_grid_electricity(self):
+        for device in ("heat_pump", "backup"):
+            d = tiny()
+            d["slot_hours"] = 0.5
+            d["scenarios"][0]["heat_demand_kwh"] = [1e10]
+            d[device].update(cop=1e10, max_output_kw=2e10)
+            d["heat_pump" if device == "backup" else "backup"]["max_output_kw"] = 0
+            if device == "backup":
+                d["jobs"] = []
+                it = 0
+            else:
+                d["recovery_fraction"] = 1
+                d["jobs"][0]["power_kw"] = 2e10
+                it = 1e10
+            strategies = p.STRATEGIES if device == "backup" else ("joint", "compute-first", "no-storage")
+            for strategy in strategies:
+                with self.subTest(device=device, strategy=strategy):
+                    d["grid_limit_kw"] = [2 * it]
+                    self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
+                    d["grid_limit_kw"] = [2 * (it + 2)]
+                    for price in (-1, 1):
+                        d["prices"] = [price]
+                        out = self.solved(d, strategy)
+                        near(out["scenarios"][0]["slots"][0]["grid_kwh"], it + 1)
+                        near(out["objective_net_cost"], price * (it + 1))
 
     def test_shared_robust_decision_and_baseline_infeasible(self):
         d = tiny(2)
