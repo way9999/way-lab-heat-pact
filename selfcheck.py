@@ -713,74 +713,71 @@ raise SystemExit(project.main(sys.argv[1:]))
                 proc.stderr = stderr.read().decode("utf-8")
                 return proc
 
-        # Real plan/compare output must preserve Unicode even through ASCII pipes.
+        # Every case has its own immutable input. Overlap cold imports and
+        # invalid-input process startup in one bounded pool, not serial batches.
         unicode_demo = copy.deepcopy(DEMO)
         unicode_demo["jobs"][0]["id"] = "作业-\U0001f525"
         unicode_demo["scenarios"][0]["id"] = "供热-\U0001f321"
         with tempfile.TemporaryDirectory(prefix="heat-pact-cli-") as directory:
-            unicode_source = Path(directory) / "input.json"
-            unicode_source.write_text(json.dumps(unicode_demo), encoding="utf-8")
-            # Independent commands keep real OS exit/ASCII stream checks, but
-            # overlap two cold imports rather than paying them serially.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                plan_proc, proc = list(pool.map(run, (["plan", str(unicode_source), "--strategy", "joint"],
-                                                     ["compare", str(unicode_source)])))
-            self.assertEqual(plan_proc.returncode, 0, plan_proc.stderr)
-            conservation(unicode_demo, p.loads(plan_proc.stdout))
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            results = p.loads(proc.stdout)
-            self.assertEqual(set(results), set(p.STRATEGIES))
-            for result in results.values():
-                conservation(unicode_demo, result)
-        self.assertEqual(source.read_bytes(), before)
-        proc = run(["plan", str(p.ROOT / "pyproject.toml")])
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("error", p.loads(proc.stderr))
-        with tempfile.TemporaryDirectory(prefix="heat-pact-unicode-") as directory:
-            source = Path(directory) / "invalid.json"
+            cases = []
+            inputs = {}
+
+            def add_case(label, raw, action="plan", data=None, error=None, status=None):
+                path = Path(directory) / f"{len(cases)}.json"
+                path.write_text(raw, encoding="utf-8")
+                inputs[path] = path.read_bytes()
+                cases.append((label, [action, str(path)], action, data, error, status))
+
+            for action in ("plan", "compare"):
+                add_case("Unicode " + action, json.dumps(unicode_demo), action, data=unicode_demo)
+            add_case("invalid JSON", (p.ROOT / "pyproject.toml").read_text(), error="")
             for group in ("jobs", "scenarios"):
                 for surrogate in ("\ud800", "\udfff"):
                     d = tiny()
                     d[group][0]["id"] = "bad" + surrogate + "id"
-                    source.write_text(json.dumps(d), encoding="utf-8")
-                    proc = run(["plan", str(source)])
-                    self.assertEqual(proc.returncode, 2)
-                    self.assertEqual(proc.stdout, "")
-                    self.assertIn("Unicode", p.loads(proc.stderr)["error"])
+                    add_case(group + repr(surrogate), json.dumps(d), error="Unicode")
             for key in ("bad\ud800key", "bad\udfffkey", "重复键-\U0001f525"):
                 raw = "{" + json.dumps(key) + ":1," + json.dumps(key) + ":2}"
-                source.write_text(raw, encoding="utf-8")
                 for action in ("plan", "compare"):
-                    with self.subTest(command=action, key=repr(key)):
-                        proc = run([action, str(source)])
-                        self.assertEqual(proc.returncode, 2)
-                        self.assertEqual(proc.stdout, "")
-                        self.assertEqual(p.loads(proc.stderr), {"error": "Duplicate JSON key: " + key})
+                    add_case(action + repr(key), raw, action, error="Duplicate JSON key: " + key)
             d = tiny()
             d["carbon_kg_per_kwh"] = [1e308]
-            source.write_text(json.dumps(d), encoding="utf-8")
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                overflow_results = list(pool.map(run, ([action, str(source)] for action in ("plan", "compare"))))
-            for proc in overflow_results:
-                self.assertEqual(proc.returncode, 2)
-                self.assertEqual(proc.stdout, "")
-                self.assertIn("Numerical result error", p.loads(proc.stderr)["error"])
+            for action in ("plan", "compare"):
+                add_case("overflow " + action, json.dumps(d), action, error="Numerical result error")
             d = tiny()
             d["jobs"] = []
             d["heat_pump"]["cop"] = 1.0000000001
             d["backup"]["max_output_kw"] = 0
-            source.write_text(json.dumps(d), encoding="utf-8")
-            proc = run(["plan", str(source)])
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(p.loads(proc.stdout)["status"], "infeasible")
+            add_case("no source", json.dumps(d), status="infeasible")
             d["heat_pump"]["cop"] = math.nextafter(1., 2.)
             d["jobs"] = tiny()["jobs"]
             d["jobs"][0]["power_kw"] = 4 * ((d["heat_pump"]["cop"] - 1) / d["heat_pump"]["cop"])
             d["recovery_fraction"] = 1
-            source.write_text(json.dumps(d), encoding="utf-8")
-            proc = run(["plan", str(source)])
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            conservation(d, p.loads(proc.stdout))
+            add_case("tiny source", json.dumps(d), data=d)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(run, (case[1] for case in cases)))
+            for (label, _, action, data, error, status), proc in zip(cases, results):
+                with self.subTest(case=label):
+                    self.assertEqual(proc.returncode, 2 if error is not None else 0, proc.stderr)
+                    if error is not None:
+                        self.assertEqual(proc.stdout, "")
+                        message = p.loads(proc.stderr)["error"]
+                        if error.startswith("Duplicate JSON key:"):
+                            self.assertEqual(message, error)
+                        else:
+                            self.assertIn(error, message)
+                    elif status is not None:
+                        self.assertEqual(p.loads(proc.stdout)["status"], status)
+                    elif action == "compare":
+                        outputs = p.loads(proc.stdout)
+                        self.assertEqual(set(outputs), set(p.STRATEGIES))
+                        for output in outputs.values():
+                            conservation(data, output)
+                    else:
+                        conservation(data, p.loads(proc.stdout))
+            for path, contents in inputs.items():
+                self.assertEqual(path.read_bytes(), contents)
+        self.assertEqual(source.read_bytes(), before)
 
     def test_actual_threaded_http(self):
         server = p.Server(("127.0.0.1", 0), p.Handler)
