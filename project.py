@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 from functools import cache
+from fractions import Fraction
 from pathlib import Path
 import socket
 import sys
@@ -374,6 +375,43 @@ def render(data, strategy, info, solution, starts, recourse):
     return out
 
 
+def thermal_bound_failure(data, selected):
+    """Necessary fixed-schedule bounds, not a replacement thermal optimizer.
+
+    Independent HP/backup/charge maxima deliberately relax shared electricity
+    and charge-mode constraints. Even that optimistic inventory must stay
+    nonnegative. Exact arithmetic preserves a tiny IT load beside ordinary heat.
+    """
+    f = Fraction
+    hours = f(data["slot_hours"])
+    store, hp, backup = data["storage"], data["heat_pump"], data["backup"]
+    hp_cop, backup_cop = f(hp["cop"]), f(backup["cop"])
+    retained = 1 - f(store["loss_per_slot"])
+    charge_eff, discharge_eff = f(store["charge_efficiency"]), f(store["discharge_efficiency"])
+    it = [hours * sum((f(j["power_kw"]) for j, s in zip(data["jobs"], selected)
+                       if s is not None and s <= t < s + j["duration"]), f(0))
+          for t in range(len(data["prices"]))]
+    for scenario in data["scenarios"]:
+        upper = f(store["initial_kwh"])
+        for t, demand in enumerate(scenario["heat_demand_kwh"]):
+            grid = (f(data["grid_limit_kw"][t]) - f(data["base_load_kw"][t])) * hours - it[t]
+            if grid < 0:
+                return "Fixed schedule exceeds grid capacity"
+            output = min(f(hp["max_output_kw"]) * hours,
+                         it[t] * f(data["recovery_fraction"]) * hp_cop / (hp_cop - 1), grid * hp_cop)
+            backup_heat = min(f(backup["max_output_kw"]) * hours, grid * backup_cop)
+            discharge = max(f(0), f(demand) - output - backup_heat)
+            if discharge > f(store["max_discharge_kw"]) * hours:
+                return "Fixed schedule exceeds useful discharge capacity"
+            charge = min(output, f(store["max_charge_kw"]) * hours)
+            upper = min(f(store["capacity_kwh"]), retained * upper + charge_eff * charge - discharge / discharge_eff)
+            if upper < 0:
+                return "Fixed schedule exhausts optimistic thermal inventory"
+        if upper < f(store["terminal_min_kwh"]):
+            return "Fixed schedule cannot reach terminal inventory even with optimistic charging"
+    return None
+
+
 def plan(data, strategy="joint"):
     if strategy not in STRATEGIES:
         raise ValueError(f"Unknown strategy: {strategy}")
@@ -397,6 +435,12 @@ def plan(data, strategy="joint"):
             if result.status != 0 or result.x is None:
                 return empty_result(strategy, stage)
             fixed = chosen_starts(starts, result.x)
+            failure = thermal_bound_failure(data, fixed)
+            elapsed = time.monotonic() - begin
+            if failure and elapsed < SOLVE_SECONDS:
+                info = {"name": "exact-thermal-bound", "status": 2, "message": failure,
+                        "mip_gap": None, "seconds": elapsed, "stages": stages}
+                return empty_result(strategy, info)
         model, starts, recourse = build(data, fixed=fixed)
         remaining = SOLVE_SECONDS - (time.monotonic() - begin)
         if remaining <= 0:

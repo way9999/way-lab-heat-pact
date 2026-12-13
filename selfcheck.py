@@ -478,6 +478,37 @@ class Checks(unittest.TestCase):
                                     self.assertLessEqual(row["grid_kwh"], 0.5 * limit + 1e-20)
 
 
+    def test_fixed_schedule_tiny_grid_thermal_inventory_bound(self):
+        d = tiny(3)
+        d.update(slot_hours=0.5, prices=[-1, 2, -1], recovery_fraction=0,
+                 base_load_kw=[0] * 3)
+        d["storage"].update(capacity_kwh=1, initial_kwh=1, loss_per_slot=0.5,
+                             charge_efficiency=0.8, discharge_efficiency=0.5,
+                             max_charge_kw=8, max_discharge_kw=8)
+        d["backup"].update(cop=1, max_output_kw=4)
+        d["scenarios"][0]["heat_demand_kwh"] = [0.625, 0.53125, 0.515625]
+        d["jobs"][0].update(duration=2, revenue=9)
+        for power in (2e-10, 2e-8):
+            d["jobs"][0]["power_kw"] = power
+            for room in (0, power):
+                d["grid_limit_kw"] = [1 + room] * 3
+                for required in (False, True):
+                    d["jobs"][0]["required"] = required
+                    original = copy.deepcopy(d)
+                    out = p.plan(d, "compute-first")
+                    self.assertEqual(d, original)
+                    if room == 0:
+                        self.assertEqual(out["status"], "infeasible")
+                        self.assertIsNone(out["objective_net_cost"])
+                        self.assertEqual(out["scenarios"], [])
+                        self.assertEqual(out["solver"]["stages"][0]["status"], 0)
+                    else:
+                        conservation(d, out)
+                        self.assertTrue(out["schedule"][0]["accepted"])
+                        for row in out["scenarios"][0]["slots"]:
+                            self.assertLessEqual(row["grid_kwh"], 0.5 * (1 + room) + 1e-14)
+
+
     def test_backup_cannot_charge_and_negative_price_modes(self):
         d = tiny(2)
         d["jobs"] = []
@@ -713,8 +744,8 @@ raise SystemExit(project.main(sys.argv[1:]))
                 proc.stderr = stderr.read().decode("utf-8")
                 return proc
 
-        # Every case has its own immutable input. Overlap cold imports and
-        # invalid-input process startup in one bounded pool, not serial batches.
+        # Every case has its own immutable input. Four workers overlap cold
+        # imports and invalid-input startup; each child keeps native threads at 1.
         unicode_demo = copy.deepcopy(DEMO)
         unicode_demo["jobs"][0]["id"] = "作业-\U0001f525"
         unicode_demo["scenarios"][0]["id"] = "供热-\U0001f321"
@@ -754,7 +785,7 @@ raise SystemExit(project.main(sys.argv[1:]))
             d["jobs"][0]["power_kw"] = 4 * ((d["heat_pump"]["cop"] - 1) / d["heat_pump"]["cop"])
             d["recovery_fraction"] = 1
             add_case("tiny source", json.dumps(d), data=d)
-            with ThreadPoolExecutor(max_workers=2) as pool:
+            with ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(run, (case[1] for case in cases)))
             for (label, _, action, data, error, status), proc in zip(cases, results):
                 with self.subTest(case=label):
