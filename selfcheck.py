@@ -7,6 +7,7 @@ Run: .venv/Scripts/python.exe -B selfcheck.py
 from __future__ import annotations
 
 import copy
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import itertools
@@ -21,6 +22,11 @@ import tempfile
 import threading
 import time
 import unittest
+
+# Keep test and CLI subprocess numerical imports single-threaded. HiGHS is
+# already single-threaded; native BLAS pools add cold-start work, not coverage.
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import numpy as np
 import scipy
@@ -430,6 +436,48 @@ class Checks(unittest.TestCase):
             for strategy in p.STRATEGIES:
                 self.assertEqual(p.plan(d, strategy)["status"], "infeasible")
 
+    def test_tiny_it_material_cost_optional_admission(self):
+        d = tiny()
+        d["slot_hours"] = 0.5
+        d["recovery_fraction"] = 0
+        d["backup"]["max_output_kw"] = 0
+        d["scenarios"][0]["heat_demand_kwh"] = [0]
+        d["jobs"][0].update(power_kw=2e-10, revenue=0.1, required=False)
+        for price, expected, accepted in ((1e10, 0, False), (-1e10, -1.1, True)):
+            d["prices"] = [price]
+            for strategy in p.STRATEGIES:
+                with self.subTest(price=price, strategy=strategy):
+                    out = self.solved(d, strategy)
+                    near(out["objective_net_cost"], expected)
+                    self.assertEqual(out["schedule"][0]["accepted"], accepted)
+
+    def test_tiny_it_grid_admission_and_contiguous_window(self):
+        d = tiny(3)
+        d.update(slot_hours=0.5, prices=[1e10, 2e10, -1e10],
+                 carbon_kg_per_kwh=[0, 0, 0], recovery_fraction=0)
+        d["backup"]["max_output_kw"] = 0
+        d["scenarios"][0]["heat_demand_kwh"] = [0, 0, 0]
+        d["jobs"][0].update(power_kw=2e-10, duration=2, revenue=10)
+        for limit in (0, 1e-10, 2e-10):
+            d["grid_limit_kw"] = [limit] * 3
+            for required in (False, True):
+                d["jobs"][0]["required"] = required
+                for strategy in p.STRATEGIES:
+                    with self.subTest(limit=limit, required=required, strategy=strategy):
+                        out = p.plan(d, strategy)
+                        if limit < 2e-10 and required:
+                            self.assertEqual(out["status"], "infeasible")
+                        else:
+                            conservation(d, out)
+                            accepted = limit == 2e-10
+                            self.assertEqual(out["schedule"][0]["accepted"], accepted)
+                            near(out["objective_net_cost"], -9 if accepted else 0)
+                            self.assertEqual(out["schedule"][0]["start"], 1 if accepted else None)
+                            if accepted:
+                                for row in out["scenarios"][0]["slots"]:
+                                    self.assertLessEqual(row["grid_kwh"], 0.5 * limit + 1e-20)
+
+
     def test_backup_cannot_charge_and_negative_price_modes(self):
         d = tiny(2)
         d["jobs"] = []
@@ -672,10 +720,13 @@ raise SystemExit(project.main(sys.argv[1:]))
         with tempfile.TemporaryDirectory(prefix="heat-pact-cli-") as directory:
             unicode_source = Path(directory) / "input.json"
             unicode_source.write_text(json.dumps(unicode_demo), encoding="utf-8")
-            proc = run(["plan", str(unicode_source), "--strategy", "joint"])
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            conservation(unicode_demo, p.loads(proc.stdout))
-            proc = run(["compare", str(unicode_source)])
+            # Independent commands keep real OS exit/ASCII stream checks, but
+            # overlap two cold imports rather than paying them serially.
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                plan_proc, proc = list(pool.map(run, (["plan", str(unicode_source), "--strategy", "joint"],
+                                                     ["compare", str(unicode_source)])))
+            self.assertEqual(plan_proc.returncode, 0, plan_proc.stderr)
+            conservation(unicode_demo, p.loads(plan_proc.stdout))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             results = p.loads(proc.stdout)
             self.assertEqual(set(results), set(p.STRATEGIES))
@@ -708,8 +759,9 @@ raise SystemExit(project.main(sys.argv[1:]))
             d = tiny()
             d["carbon_kg_per_kwh"] = [1e308]
             source.write_text(json.dumps(d), encoding="utf-8")
-            for action in ("plan", "compare"):
-                proc = run([action, str(source)])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                overflow_results = list(pool.map(run, ([action, str(source)] for action in ("plan", "compare"))))
+            for proc in overflow_results:
                 self.assertEqual(proc.returncode, 2)
                 self.assertEqual(proc.stdout, "")
                 self.assertIn("Numerical result error", p.loads(proc.stderr)["error"])

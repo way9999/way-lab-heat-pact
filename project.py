@@ -210,18 +210,29 @@ def build(data, compute_only=False, fixed=None):
             revenue.append((var, job["revenue"] / currency_unit))
         m.row([(v, 1) for v in options.values()], lo=1 if job["required"] else 0, hi=1)
         starts.append(options)
-    it = []
-    for t in range(horizon):
-        e = m.var(cost=rate[t] if compute_only else 0)
-        it.append(e)
-        terms = [(e, 1)]
-        for job, options in zip(data["jobs"], starts):
-            terms.extend((v, -hours * job["power_kw"]) for s, v in options.items() if s <= t < s + job["duration"])
-        m.row(terms, 0, 0)
-        if compute_only:
-            m.row([(e, 1)], hi=(data["grid_limit_kw"][t] - data["base_load_kw"][t]) * hours)
+    # IT is determined by the binary schedule. Substitute it into cost/grid
+    # rows so a tiny kWh equality cannot erase a material monetary cost.
+    it_terms = [[] for _ in range(horizon)]
+    for job, options in zip(data["jobs"], starts):
+        energy = hours * job["power_kw"]
+        for start, var in options.items():
+            for t in range(start, start + job["duration"]):
+                it_terms[t].append((var, energy))
+                if compute_only:
+                    m.cost[var] += energy * rate[t]
+
+    def grid_row(t, electrical=()):
+        # Preserve small binary IT contributions against HiGHS' coefficient
+        # cutoff and absolute feasibility tolerance, without changing units
+        # in the reported energy ledger or the feasible set.
+        scale = math.sqrt(min(1.0, min((e for _, e in it_terms[t] if e), default=1.0)))
+        m.row([(v, e / scale) for v, e in it_terms[t] + list(electrical)],
+              hi=(data["grid_limit_kw"][t] - data["base_load_kw"][t]) * hours / scale)
+
     if compute_only:
-        return m, starts, it, []
+        for t in range(horizon):
+            grid_row(t)
+        return m, starts, []
 
     z = m.var(lo=-math.inf, cost=1)
     store = data["storage"]
@@ -280,14 +291,14 @@ def build(data, compute_only=False, fixed=None):
                   initial_heat / scale, initial_heat / scale)
             m.row([(hc, 1), (mode, -charge_max)], hi=0)
             m.row([(sd, 1), (mode, discharge_max)], hi=discharge_max)
-            m.row([(it[t], 1), (hp_e, 1), (backup_e, 1)],
-                  hi=(data["grid_limit_kw"][t] - data["base_load_kw"][t]) * hours)
-            worst.extend([(it[t], rate[t]), (hp_e, rate[t]), (backup_e, rate[t])])
+            grid_row(t, [(hp_e, 1), (backup_e, 1)])
+            worst.extend((v, energy * rate[t]) for v, energy in it_terms[t])
+            worst.extend([(hp_e, rate[t]), (backup_e, rate[t])])
             dispatch.append((hd, hc, sd, b, state[t], state[t + 1]))
         base_cost = sum(rate[t] * data["base_load_kw"][t] * hours for t in range(horizon))
         m.row(worst, hi=-base_cost)
         recourse.append(dispatch)
-    return m, starts, it, recourse
+    return m, starts, recourse
 
 
 def solver_info(result, seconds):
@@ -378,15 +389,15 @@ def plan(data, strategy="joint"):
         begin = time.monotonic()
         fixed = None
         stages = []
-        if strategy == "compute-first":
-            model, starts, _, _ = build(data, compute_only=True)
+        if strategy == "compute-first" and data["jobs"]:
+            model, starts, _ = build(data, compute_only=True)
             result = model.solve(SOLVE_SECONDS - (time.monotonic() - begin))
             stage = solver_info(result, time.monotonic() - begin)
             stages.append(stage)
             if result.status != 0 or result.x is None:
                 return empty_result(strategy, stage)
             fixed = chosen_starts(starts, result.x)
-        model, starts, _, recourse = build(data, fixed=fixed)
+        model, starts, recourse = build(data, fixed=fixed)
         remaining = SOLVE_SECONDS - (time.monotonic() - begin)
         if remaining <= 0:
             info = {"name": "scipy-highs", "status": 1, "message": "Strategy time budget exhausted before recourse", "mip_gap": None, "seconds": time.monotonic() - begin, "stages": stages}
